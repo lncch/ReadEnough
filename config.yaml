@@ -1,0 +1,88 @@
+# sigma_fold consolidated configuration
+server:
+  base_url: "http://127.0.0.1:8001/v1" # vLLM OpenAI-compatible, no-think template
+  api_key: "EMPTY"
+  model: "Qwen/Qwen3-14B" # or Qwen/Qwen3-8B / Qwen/Qwen3-14B
+  # relative paths resolve against THIS file's directory (common.load_config), so
+  # the same config works across machines. Override with an absolute path.
+  cache_dir: "hf_cache"
+  scratch_dir: "hf_cache/tmp" # lambda-RLM REPL scratch (cwd-race fix)
+
+fold: # P4 system
+  chunk_chars: 24000 # inverted-U optimum from preliminary study
+  notes_chars: 6000
+  notes_tokens: 1500
+  draft_tokens: 32 # open-shape probe budget. Fine for short
+    # answers (oolong/sniah). Free-text-F1 golds
+    # are full sentences -> pass --draft-tokens 96
+  workers: 8
+
+accumulator: # window-free stability accumulator (author_sigma_online)
+  theta: 0.90   # min confidence to permit a stop
+  eps: 0.005    # divergence scale; a step moving less than this adds ~1
+  kappa: 2.0    # accumulated stability required before stopping
+
+stopping: # measured stop rule (tuned on dev half only)
+  # 0.95 and 0.99 must be in the grid: online_stop.theta is 0.95, so a grid
+  # stopping at 0.9 could not select the operating point the system actually
+  # deploys, and "theta tuned on dev" did not describe the shipped rule.
+  theta_grid: [0.5, 0.6, 0.7, 0.8, 0.9, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.99, 0.995]
+  eps_grid: [0.005, 0.01, 0.02, 0.05]
+  stability_window: 3
+  # Dev-tuning objective: fewest tokens among configs within `tolerance`
+  # of the best dev score. A pure score-max objective selects "never stop"
+  # whenever full reading is perfect, which is exactly when stopping matters.
+  tolerance: 0.02
+
+# Frozen schema - run_fold.py reads ONLY: rule, theta, eps, window, min_chunks,
+# use_prior_correction, record_verbalized, kappa (light rule only).
+# rule: windowed (paper Sec 2.4/2.5, DEFAULT) | light (accumulator ablation) |
+#       none (never stop = full-trajectory recording for offline tables; set
+#       record_verbalized: true there so Table 1's asked-gate row gets logged).
+online_stop:
+    # R1/R2 (trajectory recording) = none + record_verbalized true. Flip to
+    # windowed for R3 (deployment). Both overridable: --rule / --record-verbalized.
+    rule: none
+    # THE PAPER'S FIXED OPERATING POINT (Sec 3.4), selected leave-one-model-out and
+    # applied unchanged to every model and benchmark. The earlier shipped constants
+    # (theta 0.90 / eps 0.005) are superseded: they stop far too early and score
+    # 0.591 where these score 0.948 on the same trajectories. Do not "re-tune" these
+    # per benchmark -- fixed beat per-model tuning (0.925 vs 0.892 mean).
+    theta: 0.995
+    eps: 0.05
+    window: 3
+    min_chunks: 2
+    kappa: 2.0
+    use_prior_correction: true
+    record_verbalized: true
+    record_gate: true
+
+lambda_rlm: # P3 baseline
+  repo_path: "../lambda-RLM"
+  context_window_chars: 90000
+  max_tokens: 1024
+  timeout_s: 3600 # hard per-question limit (SRLM precedent: 600s/step)
+  runs: 2 # their protocol: run twice, average
+
+benchmarks:
+  buckets_tokens: [8192, 16384, 32768, 65536, 131072] # lambda-RLM macro protocol
+  longbench_v2: { n: 151, min_chars: 60000, max_chars: 400000, seed: 0 }
+  # Every benchmark sizes itself with `n` = total rows. Where a benchmark has
+  # length buckets (oolong, sniah) the rows are spread as evenly as the source
+  # allows; the build prints the counts it actually achieved.
+  oolong: { subset: "trec_coarse", n: 250, split: "validation" }
+  # S-NIAH as the RLM paper defines it (arXiv 2512.24601v3 Sec 3.1): RULER's
+  # single needle-in-a-haystack. Loaded from a revision-pinned Hugging Face
+  # subset generated with NVIDIA/RULER's official code and the Qwen3 tokenizer.
+  # NOT Sequential-NIAH: lambda-RLM's `load_sniah` pulls that different task
+  # (3-15 ordered needles, real documents, unpublished evaluation model).
+  # The gold is a 7-digit number, so the default draft_tokens/max_tokens are
+  # ample here; the 4096 budgets are only needed for free-text-F1 benchmarks.
+  sniah: { n: 250, seed: 0 } # 50 per length bucket; the reported headline build
+  codeqa: { n: 50 } # SRLM convention: LB-v2 code domain
+  browsecomp_plus:
+    { n: 30, seed: 0, documents_per_query: 10 }
+
+paths:
+  data_dir: "data"
+  results_dir: "results"
