@@ -1,23 +1,14 @@
 """CLI dispatcher for benchmark-specific data builders.
 
-python prepare_data.py longbench_v2
-python prepare_data.py codeqa
-python prepare_data.py oolong
-python prepare_data.py sniah
-python prepare_data.py browsecomp_plus
+python prepare_data.py longbench_v2 --config CONFIG
+python prepare_data.py sniah --config CONFIG
 """
 
 from __future__ import annotations
 
 import argparse
 
-from benchmark_data import (
-    browsecomp_plus,
-    codeqa,
-    longbench_v2,
-    oolong,
-    sniah,
-)
+from benchmark_data import longbench_v2, sniah
 from common import load_config
 
 
@@ -27,13 +18,10 @@ def main():
         "bench",
         choices=[
             "longbench_v2",
-            "codeqa",
-            "oolong",
             "sniah",
-            "browsecomp_plus",
         ],
     )
-    parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--config", required=True)
     args = parser.parse_args()
     config = load_config(args.config)
     try:
@@ -45,10 +33,7 @@ def main():
         )
     {
         "longbench_v2": longbench_v2,
-        "codeqa": codeqa,
-        "oolong": oolong,
         "sniah": sniah,
-        "browsecomp_plus": browsecomp_plus,
     }[args.bench](config)
 
 

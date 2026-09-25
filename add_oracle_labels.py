@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Inject evidence_char_starts into S-NIAH trajectories, post-hoc and offline.
+"""Inject deterministic evidence offsets into S-NIAH trajectories offline.
 
 RULER needle tasks have a known oracle: the needle contains the gold answer string,
-so its character offset in the source context IS the evidence position (the label
-DCC trains on, free by construction here). Trajectories drop the raw context, so we
-join back to the prepare_data output by id.
+so its character offset in the source context is the evidence position.
+Trajectories drop the raw context, so this joins the prepared input by sample ID.
 
   python add_oracle_labels.py results/traj_sniah_14b.jsonl data/sniah.jsonl
 """
-import json, shutil, sys
+import json, os, shutil, sys
 
 if len(sys.argv) != 3 or sys.argv[1] in ("-h", "--help"):
-    sys.exit(__doc__.strip() + "\n\nNOTE: pass the data file the trajectories were "
-             "RUN ON. After shuffle_chunks.py that is the shuffled build -- the "
-             "needle moved, and labelling against the original silently produces "
-             "wrong evidence positions for every question.")
+    sys.exit(__doc__.strip() + "\n\nPass the exact prepared data file used by the run.")
 
 traj_path, data_path = sys.argv[1], sys.argv[2]
 src = {}
@@ -42,8 +38,10 @@ for r in rows:
 if n_ok == 0:
     sys.exit("no needle positions recovered — check that data file matches this run")
 shutil.copy(traj_path, traj_path + ".bak")
-with open(traj_path, "w", encoding="utf-8") as f:
+temporary = traj_path + ".tmp"
+with open(temporary, "w", encoding="utf-8") as f:
     for r in rows:
         f.write(json.dumps(r) + "\n")
+os.replace(temporary, traj_path)
 print(f"annotated {n_ok}/{len(rows)} trajectories with evidence_char_starts "
       f"({n_miss} unmatched; backup: {traj_path}.bak)")

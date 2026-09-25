@@ -1,260 +1,444 @@
-# ReadEnough: Training-Free Early Stopping for Long-Context Reading
-**Authors:** <!-- TBD: final author list --> Anonymous et al.
+# ReadEnough reproducibility package
 
-<div align="center">
+This anonymous package contains the code needed to build the benchmark inputs,
+record complete long-context trajectories, replay the stopping policies, and
+regenerate the reported tables. It intentionally contains no author metadata,
+credentials, local paths, benchmark plaintext, model caches, checkpoints, or
+paid inference outputs.
 
-[![arXiv](https://img.shields.io/badge/arXiv-TBD-b31b1b)](https://arxiv.org/abs/TBD)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+## Method frozen by this package
 
-</div>
+The shared ReadEnough controller uses:
 
-<div align="center">
-  <img src="figures/fig5_context_length.png" width="900">
-  <p><em>Accuracy against document length on S-NIAH (Qwen3-14B, held-out questions). Inside the context window a single call ties everything. Beyond it, single-call reading collapses in proportion to the fraction of the document it can see (0.238 at 128K), while ReadEnough retains 0.86-0.93 at a fraction of exhaustive reading's cost.</em></p>
-</div>
+- 24,000-character document chunks;
+- 6,000-character rolling-tail notes;
+- confidence threshold `theta = 0.995`;
+- stability tolerance `epsilon = 0.05`;
+- a trailing window of `W = 3` complete answer states;
+- numeric verbalized-confidence baselines stop at `99.5` on the recorded
+  0--100 scale;
+- no question-only probe; MCQ decisions use the contextual posterior directly.
 
----
+For MCQ, confidence is the largest exact A–D posterior probability and change
+is natural-log Jensen–Shannon divergence. For open answers, confidence is the
+geometric mean probability of the generated draft tokens and change is
+`1 - token_F1` between normalized drafts. For open answers, all three drafts
+must be valid and individually exceed `theta`; the mean of the two adjacent
+changes must be at most `epsilon`. Empty, abstaining, or low-confidence drafts
+reset eligibility until three fresh qualifying states have been observed. For
+MCQ, the current posterior must clear `theta` and the same W3 stability test is
+applied.
 
-## Highlights
-- **Stopping is a measurement, not a capability to be trained.** Every published stopping signal for long-context reading is learned: activation probes fit on labeled evidence spans, or RL-trained exit gates. ReadEnough reads the frozen model's own answer distribution after each chunk and halts when the belief is **confident and has stopped moving**.
-- **Measured beats asked, consistently.** The common training-free alternative -- *asking* the model whether it has read enough -- is erratic: 8-58% premature stops across models, unrelated to model capability. The measured signal stays in a 0-12.5% band on the same trajectories.
-- **No training, no labels, no dev set, no tuning.** One fixed operating point (`theta=0.995, eps=0.05, w=3`), selected leave-one-model-out, applied unchanged to five models from two families. Fixed constants *beat* per-model tuning (0.925 vs 0.892 mean accuracy).
-- **The stopping decision is evaluated, not assumed.** Needle benchmarks expose the evidence position by construction, which yields for free the labels that latent methods train on. We use them only to *evaluate*: premature-stop rate, over-read, regret, and savings capture against an oracle ceiling.
-- **Calibrated confidence at the stop** (ECE 0.052), because the signal *is* the answer distribution -- something no trained gate or probe provides.
-- **Black-box.** Needs only top-`k` log probabilities. No activations, no training access, no architecture changes.
+All reported comparisons should be made by recording every sample to full
+context once (`rule: none`) and replaying the policies offline. This makes the
+comparisons paired and prevents a truncated run from being treated as a full
+trajectory.
 
----
+## Execution flow and gold isolation
 
-## Method
+The prepared JSONL keeps reference answers because they are required for
+offline scoring, but the reader model and stopping controller never receive
+them. For every chunk, `run_fold.py` exposes only:
 
-After every chunk the reader issues one short probe on the running notes and reads a belief `b_t` -- an answer posterior for multiple choice, a draft answer for open-ended tasks. It stops at the first step passing **both** tests:
+1. the question (and all answer choices for an MCQ), the previous notes, and
+   the current context chunk to the notes updater;
+2. the question and current notes to the measured answer probe and optional
+   verbalized/END baselines; and
+3. the resulting confidence and stability measurements to the stopping rule.
 
+The runner does **not** put `answer`, `answers`, `evidence_char_starts`,
+`needle_position_chars`, or any correctness result into a model prompt or a
+stopping decision. Evidence and answer fields are used only after inference by
+the offline scorer, evidence-timing analysis, and (for BrowseComp-Plus) the
+separate semantic judge. The answer may naturally occur inside the context;
+locating it by reading the chunks is the benchmark task, not gold leakage.
+
+The common reproduction workflow is therefore:
+
+```text
+prepare benchmark JSONL
+    -> record complete trajectories with --rule none
+    -> add deterministic evidence labels when the benchmark requires them
+    -> replay policies and score the saved trajectories offline
 ```
-confidence(b_t) >= theta        AND        mean divergence over the last w steps <= eps
-```
 
-The confidence test alone fires on transient spikes; the stability test alone cannot tell a settled belief from a settled *wrong* belief. Together they are load-bearing: removing stability costs 0.108 mean accuracy across five models (+0.333 on Gemma-3-27B).
+Use a fresh output path for each benchmark/model/configuration. Never combine
+different models, dataset builds, chunk sizes, or online-stopped trajectories
+in one JSONL. The commands in the benchmark sections below follow this exact
+workflow and can be copied from the repository root unless that section says
+to change directories first.
 
-<div align="center">
-  <img src="figures/fig2_oracle_scatter.png" width="620">
-  <p><em>Where each policy stopped against where the evidence actually is. Points below the diagonal stopped before the evidence could have been read.</em></p>
-</div>
+Each successful row stores a deterministic execution fingerprint covering the
+model, endpoint, optional provider pin, prompts/controller protocol, chunk and
+notes limits, answer-token limit, stopping constants, and recorded comparator
+signals. Resumption requires an exact fingerprint match and rejects older or
+incompatible rows. The sole cross-input exception is the documented pair of
+disjoint, explicitly tagged RULER-HotpotQA cohorts, which must still have the
+same execution fingerprint.
 
-> **Figures are generated, not committed.** Run the `make_figures.py` commands under [Figures](#figures) to populate `figures/`.
+## Baseline scope
 
----
+Headline comparisons use exactly four baselines: **full reading**, **random
+stop** (uniform over chunk endpoints, averaged over 200 draws), **verbalized
+gate** (numeric confidence at 99.5), and the separately prompted **END gate**.
+The fixed-at-25% and oracle-stop rows are evidence-timing references only.
+Confidence-only is an ablation only; it is not a headline baseline.
 
-## Results
+## Included experiments
 
-**Oracle-referenced stopping** — S-NIAH, Qwen3-14B, 115 held-out questions. `P(stop<ev)` is the fraction halting *before* the chunk containing the answer.
+| Experiment | Input size | Code |
+|---|---:|---|
+| LongBench-v2 | all 503 MCQs | repository root |
+| S-NIAH | 50 each at 8K/16K/32K/64K/128K | repository root |
+| Five-model S-NIAH replication | 250 per model | `experiments/sniah_five_model/` |
+| Qwen3-14B S-NIAH ablations | 250 matched questions | `experiments/sniah_ablations/` |
+| RULER-HotpotQA | 100 questions at five lengths (500 trajectories) | `experiments/ruler_hotpotqa/` |
+| BrowseComp-Plus | all 830 questions, prepared as one build | `experiments/browsecomp_plus/` |
+| Kimi LongBench-v2 folding ablations | frozen 80-ID cohort | `experiments/longbench_kimi_ablations/` |
 
-| Stopping signal | P(stop<ev) ↓ | Over-read | Acc | Regret | Savings capture |
-|---|---|---|---|---|---|
-| fixed @25% | 59.1% | 0.60 | 0.409 | +0.583 | — |
-| random stop | 32.2% | 2.15 | 0.678 | +0.313 | — |
-| verbalized gate (*asked*) | 9.6% | 0.00 | 0.904 | +0.087 | — |
-| confidence test only | 7.0% | 0.01 | 0.922 | +0.070 | — |
-| **ReadEnough (*measured*)** | **4.3%** | 1.35 | **0.948** | **+0.043** | **79.3%** |
-| full reading | 0.0% | 4.00 | 0.991 | +0.000 | 0.0% |
-| oracle stop | 0.0% | 0.00 | 0.991 | +0.000 | 100.0% |
+The LongBench ablation scripts reproduce the exact ordered 80-ID cohort frozen
+in `matched80_ids.json`. The preparer materializes those IDs directly from the
+official 503-row export and fails closed if any ID is absent.
 
-Savings capture is only meaningful alongside the premature rate — a policy can "save" by stopping illegally early, so it is left blank for policies that do.
+### BrowseComp-Plus construction
 
-**Every error is a timing error.** For every policy, accuracy conditioned on stopping *after* the evidence equals full-reading accuracy, and accuracy before it is 0. Early stopping's entire failure mode here is *when*, not whether the model can answer.
-
-**One fixed operating point, five models, two families** (`n=24` held-out per model):
-
-| Model | ReadEnough acc | premature | asked acc | asked premature |
-|---|---|---|---|---|
-| Qwen2.5-7B | 0.875 | 12.5% | 0.500 | 50.0% |
-| Qwen3-14B | 0.958 | 4.2% | 0.917 | 8.3% |
-| Qwen3-32B | **1.000** | **0.0%** | 0.500 | 50.0% |
-| Gemma-3-12B | 0.917 | 4.2% | 0.417 | 58.3% |
-| Gemma-3-27B | 0.875 | 12.5% | 0.750 | 25.0% |
-| **mean** | **0.925** | **6.7%** | 0.617 | 38.3% |
-
-The claim is **consistency**, not a sweep: you cannot predict in advance which deployment will be the one where an asked gate fails.
-
----
-
-## Prerequisites
-- Python **3.10+** (results produced on 3.13.7)
-- A CUDA GPU able to serve your chosen model (**A100 80GB** for 14B–32B)
-- `conda` or `pip`
+BrowseComp-Plus is prepared as one deterministic 830-question build. Every
+question receives at least ten documents and retains every mandatory
+evidence/gold document. A question with more than ten mandatory documents is
+kept with all of them; no question is split into a separate cohort.
 
 ## Installation
 
-```bash
-git clone https://github.com/<user>/ReadEnough.git
-cd ReadEnough
-pip install -r requirements.txt
-pip install vllm          # serving box only; CUDA-only, pin to your driver
-```
-
-Generate the no-think chat template from the tokenizer of the model you serve (a
-committed `qwen3_nothink.jinja` is included for Qwen3):
+Use Python 3.10 or newer. The recorded environment used Python 3.13.
 
 ```bash
-python -c "from pathlib import Path; from transformers import AutoTokenizer; Path('qwen3_nothink.jinja').write_text(AutoTokenizer.from_pretrained('Qwen/Qwen3-14B').chat_template.replace('{%- if enable_thinking is defined and enable_thinking is false %}', '{%- if true %}'))"
+python -m venv .venv
 ```
 
-Then edit `config.yaml` — at minimum `server.base_url`, `server.model`, and `server.cache_dir`.
+PowerShell:
 
----
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r .\requirements.txt
+```
 
-## Serving
-
-`--max-logprobs 25` is **required**: the probe reads top-`k` token log probabilities, and the server silently returns fewer without it.
+Linux/macOS:
 
 ```bash
-MODEL=Qwen/Qwen3-14B PORT=8001 CACHE=/path/to/hf_cache bash serve_vllm.sh
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
----
+For local GPU serving, install a vLLM build compatible with the machine's CUDA
+stack separately. Hosted runs use the OpenAI-compatible client in
+`requirements.txt`.
 
-## Reproducing the headline result
-
-**1. Build the data.** S-NIAH is RULER's single needle-in-a-haystack, 50 instances per length bucket across {8K, 16K, 32K, 64K, 128K} tokens.
+## Validate before inference
 
 ```bash
-python prepare_data.py sniah
+python validate_release.py
 ```
 
-**2. Record full trajectories.** `--rule none` reads every chunk and logs the belief at each step, so every stopping policy can be replayed offline from one run. This is what makes all comparisons paired by construction.
+The validator checks syntax, required files, empty credential fields, the
+controller invariants, excluded result/data/cache directories,
+and common absolute-path or secret patterns. Run the included semantic
+regression tests as well:
 
 ```bash
-python run_fold.py --data data/sniah.jsonl --out results/traj_sniah_14b.jsonl \
-  --rule none --record-verbalized --record-gate --workers 8
+python -m unittest -v test_release_semantics.py
 ```
 
-**3. Attach oracle labels.** The needle contains the gold answer, so its character offset *is* the evidence position — recovered post-hoc, never seen by the method.
+## Authentication and endpoints
+
+Never put a key in YAML. For OpenRouter:
+
+```powershell
+$env:OPENROUTER_API_KEY = "YOUR_KEY"
+```
 
 ```bash
-python add_oracle_labels.py results/traj_sniah_14b.jsonl data/sniah.jsonl
+export OPENROUTER_API_KEY="YOUR_KEY"
 ```
 
-**4. Score.** `policies` prints the signal comparison and the theta/eps sensitivity grid; `evidence` prints the oracle table.
+For a local OpenAI-compatible endpoint, set `server.base_url`, `server.model`,
+and `server.api_key` in a copied config, or use the supported environment
+overrides `MODEL`; the endpoint remains explicit in the selected YAML config.
+
+The server must expose generated-token log probabilities. MCQ additionally
+requires constrained A–D generation with a measured score for every choice.
+The run aborts if an endpoint omits required probabilities; it never inserts a
+missing-label fallback.
+
+## LongBench-v2: full 503
+
+Prepare once:
 
 ```bash
-python analyze.py policies --traj results/traj_sniah_14b.jsonl
-python analyze.py evidence --traj results/traj_sniah_14b.jsonl
+python prepare_data.py longbench_v2 --config configs/longbench_full.yaml
 ```
 
-To reproduce the paper's tuning-free setting exactly, pin the grids to the fixed
-operating point in `config.yaml`:
-
-```yaml
-stopping:
-  theta_grid: [0.995]
-  eps_grid: [0.05]
-```
-
----
-
-## Baselines
-
-All in-fold baselines (full reading, fixed fractions, random, the verbalized
-*asked* gate, confidence-only, accumulator) are replayed from the same
-trajectories by `analyze.py` — no extra runs needed. Two system-level baselines
-run separately:
+Qwen3.5-397B-A17B full trajectories:
 
 ```bash
-# single-call direct reading; cap must exceed the model window to be fair
-python run_direct.py --data data/sniah.jsonl --out results/direct_sniah.jsonl --cap_chars 150000
-
-# lambda-RLM (clone the baseline first; see config.lambda_rlm.repo_path)
-python run_lambda.py --data data/sniah.jsonl --out results/lambda_sniah.jsonl --workers 4
-python analyze.py paired --fold results/traj_sniah_14b.jsonl --lam results/lambda_sniah.jsonl
+python -u run_fold.py \
+  --data data/longbench_v2_all.jsonl \
+  --out results/longbench_qwen35_full.jsonl \
+  --config configs/longbench_full.yaml \
+  --workers 8 --rule none --record-verbalized --record-gate
 ```
 
----
-
-## Ablations
+Kimi K2.5 uses the same input/configuration and overrides only the model/output:
 
 ```bash
-# chunk-order shuffle: does timing track the EVIDENCE or just read depth?
-python shuffle_chunks.py --data data/sniah.jsonl --out data/sniah_shuf.jsonl --seed 0
-# then re-run steps 2-4 above against the shuffled build
-# (pass the SHUFFLED data file to add_oracle_labels.py -- the needle moved)
-
-# prior correction on open-ended tasks: harvest question-only drafts, then replay
-python harvest_null_drafts.py --data data/sniah.jsonl --out results/null_drafts.jsonl
-python analyze.py policies --traj results/traj_sniah_14b.jsonl --null-drafts results/null_drafts.jsonl
+MODEL=moonshotai/kimi-k2.5 python -u run_fold.py \
+  --data data/longbench_v2_all.jsonl \
+  --out results/longbench_kimi_full.jsonl \
+  --config configs/longbench_full.yaml \
+  --workers 8 --rule none --record-verbalized --record-gate
 ```
 
-## Figures
+Rerun the identical command after a transport failure. Successful IDs are
+resumed rather than repeated. Use a small paid smoke test first by adding
+`--limit 1 --workers 1` and a separate output path.
+
+Replay the frozen controller on all complete trajectories:
 
 ```bash
-python make_figures.py buckets --traj results/traj_sniah_14b.jsonl --direct results/direct_sniah.jsonl
-python make_figures.py scatter --traj results/traj_sniah_14b.jsonl
-python make_figures.py belief  --traj results/traj_lbv2_14b.jsonl     # needs an MCQ build
-python make_figures.py degrade --traj results/traj_sniah_7b.jsonl:Qwen2.5-7B \
-                                      results/traj_sniah_14b.jsonl:Qwen3-14B \
-                                      results/traj_sniah_32b.jsonl:Qwen3-32B
+python -u analyze.py policies \
+  --traj results/longbench_qwen35_full.jsonl \
+  --config configs/longbench_full.yaml --verbalized-at 99.5
 ```
 
-Every figure imports its policies, scoring and tuning from `analyze.py`, so a
-figure cannot silently disagree with a table. (An earlier version re-implemented
-them and drifted — see `AUDIT_FIXES.md`.)
-
----
-
-## Configuration
-
-### Core
-
-| Key | Description | Default |
-|---|---|---|
-| `server.base_url` | vLLM OpenAI-compatible endpoint | `http://127.0.0.1:8001/v1` |
-| `server.model` | Model id, stamped into every record | `Qwen/Qwen3-14B` |
-| `fold.chunk_chars` | Characters per chunk | `24000` |
-| `fold.notes_chars` | Running-notes cap | `6000` |
-| `fold.workers` | Concurrent questions | `8` |
-| `stopping.theta_grid` | Confidence grid; pin to `[0.995]` for the paper setting | 13 values |
-| `stopping.eps_grid` | Stability grid; pin to `[0.05]` | `[0.005 … 0.05]` |
-| `stopping.stability_window` | `w` | `3` |
-| `stopping.tolerance` | Dev objective: fewest tokens within this of best score | `0.02` |
-| `online_stop.rule` | `none` (record) \| `windowed` (deploy) \| `light` (ablation) | `none` |
-
-### `run_fold.py`
-
-| Flag | Description |
-|---|---|
-| `--rule {none,windowed,light}` | Override the config's stopping rule |
-| `--record-verbalized` | Log the numeric *asked*-confidence (needed for the asked-gate row) |
-| `--record-gate` | Log the binary sufficiency gate |
-| `--no-prior-correction` | Disable prior correction (MCQ only) |
-| `--limit N` / `--workers N` | Subset / concurrency |
-
----
-
-## Notes on measurement
-
-Four classes of silent error moved numbers materially during development; the
-pipeline now guards against each, and `AUDIT_FIXES.md` documents them:
-
-1. **Fabricated posteriors** — unconstrained MCQ probes invented or floored letters on 54% of logged steps. Probes are now constrained to the option set.
-2. **Tuner degeneracy** — a score-maximizing objective selects "never stop" whenever full reading is perfect, which is exactly when stopping matters. The objective is cost-minimizing within an accuracy tolerance.
-3. **Lumped token accounting** — charging every policy for every probe type biases comparisons toward heavier policies. Costs are now split per policy.
-4. **Unstamped provenance** — records without a `model` field once produced a false counter-example to the central claim. Every record now stamps model and endpoint; unstamped files are uncitable.
-
-Run the test suite:
+Set `MODEL=moonshotai/kimi-k2.5` when replaying the Kimi trajectories. The
+stopping parameters remain the same frozen `theta=0.995` configuration.
+The fixed headline controller is never changed by analysis. The paper's
+same-question exploratory upper-bound sweep is reproduced separately with:
 
 ```bash
-python test_scoring.py && python test_extract_letter.py && python test_constraint_preflight.py
+python -u analyze_threshold_sweep.py \
+  --traj results/longbench_qwen35_full.jsonl \
+  --config configs/longbench_full.yaml \
+  --out results/longbench_qwen35_theta_sweep
 ```
 
----
+Appendix timing uses the stated mean-time-per-chunk estimator and reports the
+total time over the complete benchmark, rather than a per-sample latency:
 
-## Citation
-
-```bibtex
-@misc{readenough2026,
-  title  = {ReadEnough: Training-Free Early Stopping for Long-Context Reading},
-  author = {TBD},
-  year   = {2026},
-  eprint = {TBD},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.CL}
-}
+```bash
+python -u analyze_timing.py \
+  --traj results/longbench_qwen35_full.jsonl \
+  --config configs/longbench_full.yaml \
+  --out results/longbench_qwen35_timing
 ```
+
+## S-NIAH
+
+Prepare the pinned 250-row, five-length dataset:
+
+```bash
+python prepare_data.py sniah --config configs/sniah_full.yaml
+```
+
+Record and label full trajectories:
+
+```bash
+python -u run_fold.py \
+  --data data/sniah.jsonl --out results/sniah_qwen35_full.jsonl \
+  --config configs/sniah_full.yaml \
+  --workers 8 --rule none --record-verbalized --record-gate
+python add_oracle_labels.py results/sniah_qwen35_full.jsonl data/sniah.jsonl
+python analyze.py policies --traj results/sniah_qwen35_full.jsonl \
+  --config configs/sniah_full.yaml
+python analyze.py evidence --traj results/sniah_qwen35_full.jsonl \
+  --config configs/sniah_full.yaml
+```
+
+The five-model replication reuses the canonical runtime at the repository root:
+
+```bash
+cd experiments/sniah_five_model
+python -u run_five_models.py --model all --workers 8 --prepare
+python -u analyze_five_model_table.py
+python -u analyze_parameter_selection.py
+```
+
+`--prepare` creates the shared pinned 250-question input before running every
+model. The runner performs the required API preflight for each model, records
+complete trajectories, resumes failed samples on rerun, and adds the
+deterministic needle-position labels used by the two analyzers.
+
+Run the Qwen3-14B chunk/notes ablations from
+`experiments/sniah_ablations/`:
+
+```bash
+python -u run_sniah_ablations.py \
+  --arms base24_notes6 chunk12 chunk48 notes3 notes12 \
+  --workers 8 --prepare
+python -u analyze_sniah_ablations.py
+```
+
+This runs the five unique full-trajectory configurations over the same 250
+questions. Rerun the identical command to resume transport failures before
+starting the analyzer.
+
+## RULER-HotpotQA
+
+This adapter pins NVIDIA/RULER and builds official `qa_2` data. From
+`experiments/ruler_hotpotqa/`, generate the official pool and select each
+disjoint 5x50 cohort without consulting model outputs:
+
+```bash
+python -m pip install -r ../../requirements.txt
+python -m pip install -r requirements_data_generation.txt
+python -u generate_official_ruler_data.py \
+  --repo-dir official_ruler \
+  --output-root official_ruler_qwen3_14b \
+  --tokenizer-type hf --tokenizer-path Qwen/Qwen3-14B \
+  --lengths 8192 16384 32768 65536 131072 --num-samples 500
+python -u prepare_ruler_hotpotqa.py --ruler-root official_ruler_qwen3_14b \
+  --lengths 8192 16384 32768 65536 131072 \
+  --samples-per-length 50 --seed 42 --selection-offset 0 \
+  --out data/ruler_hotpotqa_first.jsonl
+python -u prepare_ruler_hotpotqa.py --ruler-root official_ruler_qwen3_14b \
+  --lengths 8192 16384 32768 65536 131072 \
+  --samples-per-length 50 --seed 42 --selection-offset 50 \
+  --out data/ruler_hotpotqa_second.jsonl
+```
+
+Run each model with the canonical root trajectory recorder. Append both
+cohorts to the same output; successful IDs are resumed automatically:
+
+```bash
+MODEL=qwen/qwen3-14b python -u ../../run_fold.py \
+  --data data/ruler_hotpotqa_first.jsonl \
+  --config configs/config_openrouter.yaml \
+  --out results/qwen14_full.jsonl --workers 8 \
+  --rule none --record-verbalized --record-gate
+MODEL=qwen/qwen3-14b python -u ../../run_fold.py \
+  --data data/ruler_hotpotqa_second.jsonl \
+  --config configs/config_openrouter.yaml \
+  --out results/qwen14_full.jsonl --workers 8 \
+  --rule none --record-verbalized --record-gate
+```
+
+The other reported model overrides are `moonshotai/kimi-k2.5` and
+`qwen/qwen3.5-397b-a17b`.
+
+Analyze complete trajectories with the shared defaults and mean adjacent
+change:
+
+```bash
+python -u analyze_ruler_hotpotqa.py \
+  --traj results/qwen14_full.jsonl \
+  --data data/ruler_hotpotqa_first.jsonl \
+         data/ruler_hotpotqa_second.jsonl \
+  --out-dir results/analysis \
+  --theta 0.995 --eps 0.05 --window 3
+```
+
+The RULER threshold and located-answer-proxy tables are separate analyses:
+
+```bash
+python -u analyze_threshold_sweep.py --traj results/qwen14_full.jsonl \
+  --data data/ruler_hotpotqa_first.jsonl data/ruler_hotpotqa_second.jsonl \
+  --out results/theta_sweep
+python -u analyze_evidence_proxy.py --traj results/qwen14_full.jsonl \
+  --data data/ruler_hotpotqa_first.jsonl data/ruler_hotpotqa_second.jsonl \
+  --out results/evidence_proxy
+```
+
+## BrowseComp-Plus
+
+From `experiments/browsecomp_plus/`, build the complete benchmark once:
+
+```bash
+python -u prepare_browsecomp_all830.py
+```
+
+Plan before spending, then run each model:
+
+```bash
+python -u run_browsecomp_all830.py --arm kimi --plan-only
+python -u run_browsecomp_all830.py --arm qwen35 --plan-only
+python -u run_browsecomp_all830.py --arm qwen14 --plan-only
+python -u run_browsecomp_all830.py --arm kimi \
+  --workers 8 --confirm-paid-run
+python -u run_browsecomp_all830.py --arm qwen35 \
+  --workers 8 --confirm-paid-run
+python -u run_browsecomp_all830.py --arm qwen14 \
+  --workers 8 --confirm-paid-run
+python -u analyze_browsecomp_all830.py --arm kimi --judge-model qwen/qwen3-32b
+python -u analyze_browsecomp_all830.py --arm qwen35 --judge-model qwen/qwen3-32b
+python -u analyze_browsecomp_all830.py --arm qwen14 --judge-model qwen/qwen3-32b
+```
+
+The judge model is explicit so endpoint incompatibility cannot silently change
+the evaluation protocol. Use the same validated judge for all three arms. The judge
+runs at temperature zero. Its cache is keyed by a content hash but stores judge
+outputs, so it remains under ignored `results/` and must never be committed.
+Decrypted benchmark text must never be committed.
+
+## LongBench-v2 Kimi ablations
+
+The ablation code is included because the ablation tables are reported results
+and must be reproducible. The directory reuses the canonical root runner. From
+`experiments/longbench_kimi_ablations/`:
+
+```bash
+python -u make_matched_80.py --source ../../data/longbench_v2_all.jsonl
+python -u run_ablations.py --source-root ../.. --workers 8 --arm all
+python -u analyze_ablations.py
+```
+
+These scripts intentionally retain the exact 80-ID execution protocol from the
+reported ablation. The IDs and their order are frozen in `matched80_ids.json`;
+`make_matched_80.py` materializes only those IDs and never reads model outputs.
+Do not replace this cohort or relabel a different subset as the reported
+experiment.
+Every headline fixed-policy experiment and ablation uses the shared frozen
+`theta=0.995`. Rows explicitly labelled ``best theta'' are exploratory
+same-question upper bounds produced by the sweep scripts and do not replace the
+fixed controller. By default every arm, including the
+24K/6K baseline, is rerun. Reuse an
+external compatible baseline only with the explicit
+`--reuse-existing-base PATH` option; the runner validates its IDs, model,
+chunking, and recorded comparator signals before accepting it.
+
+## Outputs and accounting
+
+Trajectory JSONL is append-only and resumable. Each step stores the notes,
+answer state, confidence, divergence inputs, split token counters, and latency.
+Logical policy cost charges only the fold/probe/gate calls consumed through the
+policy's stopping step. Physical recording cost includes every signal requested
+during full-trajectory collection.
+
+Expected generated files are ignored by version control:
+
+- `data/`: locally prepared benchmark text;
+- `results/`: trajectories, tables, and judge cache;
+- `checkpoints/`: per-chunk recovery state;
+- `hf_cache/`, `vendor/`, and local virtual environments.
+
+## Source map
+
+- `common.py`: API transport, retry policy, scoring, normalization, and I/O.
+- `draft_cleaner.py`: shared open-draft normalization and conservative abstention detection.
+- `run_fold.py`: folding, rolling-tail notes, probes, and online controller.
+- `analyze.py`: offline policy replay and evidence-relative analysis.
+- `benchmark_data/`: LongBench-v2, S-NIAH, and benchmark builders.
+- `configs/`: frozen full-trajectory profiles.
+- `experiments/`: benchmark-specific adapters and ablations. These import the
+  canonical root runtime; byte-identical copies are intentionally excluded.
+
+## Reproducibility rules
+
+1. Do not tune on the reported test trajectories unless the row is explicitly
+   labelled post-hoc.
+2. Do not compare policies from different sample-ID sets.
+3. Do not treat a truncated trajectory as full context.
+4. Do not replace missing logits or token log probabilities with constants.
+5. Do not charge one policy for another policy's probe calls.
+6. Record the model identifier, endpoint, build ID, and configuration with every
+   result.

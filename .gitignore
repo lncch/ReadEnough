@@ -1,25 +1,17 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
 .venv/
-venv/
-
-# Benchmark builds and run outputs: regenerate with prepare_data.py / run_fold.py.
-# Trajectory files are large and contain full document chunks.
+__pycache__/
+.pytest_cache/
+pytest-cache-files-*/
+*.py[cod]
 data/
 results/
+checkpoints/
 hf_cache/
-*.jsonl
-*.jsonl.bak
-*.jsonl.prenorm
-
-# Generated figures (make_figures.py). Committed copies for the README are the
-# exception -- force-add those: git add -f figures/fig5_context_length.png
-figures/*.pdf
-figures/*.png
-
-config.local.yaml
+cache/
+vendor/
+official_ruler/
+official_ruler_*/
+figures/
+*.log
+*.tmp*
 .env
-
-# macOS
-.DS_Store

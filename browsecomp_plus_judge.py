@@ -3,15 +3,18 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TypedDict
 
 from openai import OpenAI
+from common import chat
 
-OFFICIAL_JUDGE_MODEL: Final = "Qwen/Qwen3-32B"
+# OpenRouter's canonical identifier for the evaluator weights.
+OFFICIAL_JUDGE_MODEL: Final = "qwen/qwen3-32b"
 OFFICIAL_EVALUATOR_COMMIT: Final = "046949032b0328319cc9a02663a759ec601d9402"
-PROTOCOL_ID: Final = f"rlm-first_bcp-official_{OFFICIAL_EVALUATOR_COMMIT[:7]}"
+PROTOCOL_ID: Final = f"browsecomp-plus-official_{OFFICIAL_EVALUATOR_COMMIT[:7]}"
 GRADER_TEMPLATE: Final = Path(__file__).with_name(
     "browsecomp_plus_grader_prompt.txt"
 ).read_text().strip()
@@ -96,11 +99,8 @@ def parse_judge_response(text: str) -> JudgeParsed:
         r"\*\*reasoning\*\*:\s*(.*?)(?=\n\*\*correct:\*\*|\n\*\*correct\*\*:|\ncorrect:|$)",
         r"reasoning:\s*(.*?)(?=\ncorrect:|$)",
     ), text, re.IGNORECASE | re.DOTALL)
-    # \b matters: without it "correct:" matches inside "incorrect:", so a grader
-    # writing "the response is incorrect: no doubt" parsed as a clean verdict of
-    # correct=no, and "incorrect: yes" would have parsed as correct=yes — an
-    # inverted verdict reported as a successful parse. "in" and "correct" are both
-    # word characters, so \b cannot match between them.
+    # The word boundary prevents ``correct:`` from matching inside
+    # ``incorrect:`` and inverting the parsed verdict.
     correct_text = _first_match((
         r"\*\*correct:\*\*\s*(yes|no)",
         r"\*\*correct\*\*:\s*(yes|no)",
@@ -134,7 +134,7 @@ class BrowseCompPlusJudge:
         self._cache: dict[str, CachedJudge] = {}
         self._pending = 0
         if cache_path.exists():
-            self._cache = json.loads(cache_path.read_text())
+            self._cache = json.loads(cache_path.read_text(encoding="utf-8"))
 
     @property
     def cache_size(self) -> int:
@@ -144,10 +144,8 @@ class BrowseCompPlusJudge:
         settings = self._settings
         material = "\x00".join((
             PROTOCOL_ID,
-            # The grader PROMPT is part of the measurement. Without it in the key,
-            # editing browsecomp_plus_grader_prompt.txt silently reuses every
-            # verdict produced by the old prompt, and the cache reports agreement
-            # with a grader that no longer exists.
+            # The grader prompt is part of the measurement, so its hash is part
+            # of the cache key.
             _GRADER_TEMPLATE_HASH,
             settings.model,
             str(settings.temperature),
@@ -178,25 +176,32 @@ class BrowseCompPlusJudge:
             return JudgeOutcome(parsed, cached["raw_response"], True)
 
         settings = self._settings
-        extra_body: dict[str, object] = {
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-        if settings.top_k is not None:
-            extra_body["top_k"] = settings.top_k
-        result = self._client.chat.completions.create(
-            model=settings.model,
-            messages=[{"role": "user", "content": GRADER_TEMPLATE.format(
-                question=item.question,
-                response=item.response,
-                correct_answer=item.correct_answer,
-            )}],
-            temperature=settings.temperature,
-            max_tokens=settings.max_tokens,
-            extra_body=extra_body,
-            **({"top_p": settings.top_p} if settings.top_p is not None else {}),
+        prompt = GRADER_TEMPLATE.format(
+            question=item.question,
+            response=item.response,
+            correct_answer=item.correct_answer,
         )
-        raw_response = result.choices[0].message.content or ""
+        raw_response = ""
         parsed = parse_judge_response(raw_response)
+        for parse_attempt in range(1, 5):
+            result = chat(
+                self._client, settings.model, "", prompt,
+                temperature=settings.temperature,
+                max_tokens=settings.max_tokens,
+                top_p=settings.top_p,
+                top_k=settings.top_k,
+            )
+            raw_response = result.choices[0].message.content or ""
+            parsed = parse_judge_response(raw_response)
+            if not parsed.parse_error:
+                break
+            if parse_attempt < 4:
+                time.sleep(min(2 ** (parse_attempt - 1), 8))
+        if parsed.parse_error:
+            raise JudgeParseError(
+                "grader verdict unreadable after 4 identical attempts; "
+                f"raw tail={raw_response[-200:]!r}"
+            )
         self._cache[key] = CachedJudge(
             protocol_id=PROTOCOL_ID,
             judge_model=settings.model,
@@ -224,6 +229,8 @@ class BrowseCompPlusJudge:
             return
         self._cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._cache_path.with_suffix(self._cache_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._cache, ensure_ascii=False))
+        tmp.write_text(
+            json.dumps(self._cache, ensure_ascii=False), encoding="utf-8"
+        )
         tmp.replace(self._cache_path)   # atomic: a crash mid-write cannot corrupt it
         self._pending = 0

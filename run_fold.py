@@ -1,39 +1,30 @@
-"""P4: measured Sigma Fold with the Light window-free accumulator.
+"""ReadEnough chunked reader and trajectory recorder.
 
-MCQ uses adjacent JSD over prior-corrected posteriors. Open-answer tasks use
-``1 - token_F1(previous_answer, current_answer)``. After chunk two, stability
-is accumulated as ``max(0, stability + 1 - divergence / 0.005)``. Execution
-stops when confidence is at least 0.90 and stability is at least 2.
-
-There is no stability window, minimum context fraction, or additional
-confidence-question model call.
-
-  python run_fold.py --data data/longbench_v2.jsonl --out results/fold_lbv2.jsonl
+The controller is the windowed confidence-and-stability rule over the
+measured contextual answer distribution. ``rule: none`` records complete
+trajectories for paired offline replay.
 """
 from __future__ import annotations
-import argparse, math, re, time
+import argparse, hashlib, json, math, os, re, time
 from pathlib import Path
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from common import (append_jsonl, chat, f1_tokens, load_config, make_client,
-                    jsd, posterior_from_logprobs, prior_corrected, ProbeInvalid,
-                    read_jsonl, resume_ids, usage)
+from draft_cleaner import normalize_draft
+from common import (append_jsonl, chat, f1_tokens, is_non_answer, load_config,
+                    make_client, jsd, posterior_from_logprobs,
+                    ProbeInvalid, read_jsonl, resume_ids, usage,
+                    verify_constrained_decoding)
 
 _WLOCK = threading.Lock()   # append_jsonl is not atomic across threads
 
-# Stopping config. Defaults = paper Sec 2.4/2.5 (windowed rule). Overridden by the
-# `online_stop:` block of --config in main(). rule: "windowed" (paper) | "light"
-# (teammate's window-free accumulator) | "none" (never stop = full-trajectory recording,
-# required for offline policy tables and the B1 runtime-vs-offline diagnostic).
-STOP = {"rule": "windowed", "theta": 0.90, "eps": 0.005, "window": 3,
-        "min_chunks": 2, "kappa": 2.0, "use_prior_correction": True,
+# Stopping configuration. The ``online_stop`` config block may override these
+# defaults. ``rule: none`` records full trajectories for paired offline replay.
+STOP = {"rule": "windowed", "theta": 0.995, "eps": 0.05, "window": 3,
+        "min_chunks": 3,
         "record_verbalized": False, "record_gate": False}
 
-# The "asked" baseline signal for Table 1: GRU-Mem's exit-gate prompt in its untrained
-# form (their w/o-RL ablation licenses this). Core line quoted from their Fig. 3.
-# TODO-verify: diff the full wording against GRU-Mem (arXiv 2602.10560) Fig. 3 verbatim.
-# Numeric self-reported confidence: the audited core's comparator signal. analyze.py
-# thresholds it (stop_verbalized) and the measured-vs-asked AUROC claim needs it.
+# Numeric self-reported confidence and the direct END/CONTINUE decision are
+# recorded as distinct comparator signals.
 VERB = ("QUESTION:\n{qblock}\n\nNOTES SO FAR:\n{notes}\n\nHow confident are you "
         "(0-100) that the notes are sufficient to answer correctly? "
         "Reply with ONLY a number.\nConfidence:")
@@ -43,6 +34,34 @@ VERBALIZED_PROMPT = (
     "Decide whether the notes contain enough information to answer the question. "
     "ONLY when enough information is collected, return <next>end</next>. "
     "Otherwise return <next>continue</next>.\nDecision:")
+
+
+def parse_gate_response(text):
+    """Parse only an exact bare or XML-wrapped END/CONTINUE decision."""
+    value = (text or "").strip()
+    try:
+        decoded = json.loads(value)
+        if isinstance(decoded, str):
+            value = decoded.strip()
+    except Exception:  # noqa: BLE001 - non-JSON text is the normal case
+        pass
+    match = re.fullmatch(
+        r"(?:<next>\s*(end|continue)\s*</next>|(end|continue))",
+        value,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        # Some reasoning models obey the requested tagged decision first, then
+        # append an explanation. The leading tag is still an unambiguous raw
+        # END/CONTINUE decision; do not search later prose for a guess.
+        match = re.match(
+            r"^<next>\s*(end|continue)\s*</next>(?:\s+[\s\S]+)$",
+            value,
+            flags=re.IGNORECASE,
+        )
+    if not match:
+        return None
+    return (match.group(1) or (match.group(2) if match.lastindex >= 2 else None)).lower() == "end"
 
 FOLD_SYS_MCQ = ("You maintain running NOTES that gather every piece of information "
                 "relevant to answering a multiple-choice question about a long "
@@ -83,22 +102,83 @@ PROBE_OPEN = (
     "Answer:"
 )
 
-def normalize_draft(txt):
-    """Canonical form of an open-ended draft, used for stability comparisons.
+PROTOCOL_ID = hashlib.sha256(json.dumps({
+    "controller": "windowed_mean_adjacent_v3_all_open_states_confident",
+    "notes_retention": "rolling_tail",
+    "mcq_measurement": "strict_constrained_exact_candidates",
+    "optional_signal_parsing": "strict_with_invalid_marker_v2",
+    "non_answer_cleaner": "conservative_explicit_abstention_v2",
+    "prompts": {
+        "fold_mcq": FOLD_SYS_MCQ,
+        "fold_open": FOLD_SYS_OPEN,
+        "fold_user": FOLD_USER,
+        "probe_mcq": PROBE_MCQ,
+        "probe_open": PROBE_OPEN,
+        "numeric_confidence": VERB,
+        "asked_gate": VERBALIZED_PROMPT,
+    },
+}, sort_keys=True).encode()).hexdigest()[:16]
 
-    Strips answer labels before comparing: larger models alternate between "Answer: X"
-    and "X", which string-equality stability reads as the answer changing when it never
-    moved (the open rule then never fires). Shared with harvest_null_drafts.py so a
-    question-only draft is comparable to a step draft -- if the two normalizations ever
-    diverge, the prior-correction ablation silently measures formatting, not priors.
-    """
-    t, prev = (txt or "").strip(), None
-    while t != prev:
-        prev = t
-        t = re.sub(r"^\s*(the\s+)?(final\s+)?answer\s*(is)?\s*[:\-]?\s*", "", t, flags=re.I)
-        t = re.sub(r"^[\s'\"`*(\[]+|[\s'\"`*.)\]]+$", "", t)
-    return " ".join(t.lower().split())
+EXECUTION_FINGERPRINT_VERSION = 1
 
+
+def execution_config(cfg, stop_cfg=None):
+    """Canonical, non-secret description of every trajectory-affecting setting."""
+    fold = cfg["fold"]
+    stop = dict(STOP if stop_cfg is None else stop_cfg)
+    return {
+        "version": EXECUTION_FINGERPRINT_VERSION,
+        "protocol_id": PROTOCOL_ID,
+        "model": str(cfg["server"]["model"]),
+        "base_url": str(cfg["server"].get("base_url") or "").rstrip("/"),
+        "openrouter_provider": os.environ.get("OPENROUTER_PROVIDER", "").strip(),
+        "fold": {
+            key: int(fold[key])
+            for key in ("chunk_chars", "notes_chars", "notes_tokens", "draft_tokens")
+        },
+        "online_stop": {
+            "rule": str(stop["rule"]),
+            "theta": float(stop["theta"]),
+            "eps": float(stop["eps"]),
+            "window": int(stop["window"]),
+            "min_chunks": int(stop["min_chunks"]),
+            "record_verbalized": bool(stop["record_verbalized"]),
+            "record_gate": bool(stop["record_gate"]),
+        },
+    }
+
+
+def execution_fingerprint(spec):
+    return hashlib.sha256(
+        json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def validate_execution_resume(existing, expected_spec, expected_fingerprint):
+    """Refuse to reuse a successful row produced under any different setting."""
+    sample_id = str(existing.get("id"))
+    if existing.get("execution_fingerprint") != expected_fingerprint:
+        raise RuntimeError(
+            f"Output ID {sample_id} lacks the expected execution fingerprint; "
+            "use a new output path"
+        )
+    if existing.get("execution_config") != expected_spec:
+        raise RuntimeError(
+            f"Output ID {sample_id} uses different execution settings; "
+            "use a new output path"
+        )
+
+
+def compatible_disjoint_ruler_cohort(existing, current_rows):
+    """True only for the documented two-file RULER-HotpotQA append workflow."""
+    current_benchmarks = {
+        str(row.get("benchmark")) for row in current_rows
+        if row.get("benchmark") is not None
+    }
+    return (
+        current_benchmarks == {"ruler_hotpotqa"}
+        and existing.get("benchmark") == "ruler_hotpotqa"
+    )
 
 def qblock(row):
     if row["task_shape"] == "mcq":
@@ -108,71 +188,69 @@ def qblock(row):
     return row["question"]
 
 
-def online_stop_decision(steps, task_shape, baseline_post=None, stop_cfg=None):
-    """Update and evaluate the Light accumulator for the latest step.
-
-    ``baseline_post`` and ``stop_cfg`` remain accepted for compatibility with
-    older callers. The posterior has already been prior-corrected in each MCQ
-    step, and the Light constants above are the only active thresholds.
-    """
-    del baseline_post, stop_cfg
+def online_stop_decision(steps, task_shape, stop_cfg=None):
+    """Evaluate the frozen windowed controller at the latest completed step."""
+    cfg = dict(STOP)
+    if stop_cfg is not None:
+        cfg.update({key: value for key, value in stop_cfg.items() if key in cfg})
     current = steps[-1]
-    pkey = "corrected_posterior" if (STOP["use_prior_correction"]
-                                     and "corrected_posterior" in current) else "posterior"
     # per-step divergence (recorded under every rule, incl. "none", for offline analysis)
     if len(steps) == 1:
         divergence = None
     elif task_shape == "mcq":
-        divergence = jsd(steps[-2][pkey], current[pkey])
+        divergence = jsd(steps[-2]["posterior"], current["posterior"])
     else:
-        divergence = 1.0 - f1_tokens(steps[-2]["draft"], current["draft"])
+        divergence = 1.0 - f1_tokens(
+            steps[-2]["draft_norm"], current["draft_norm"]
+        )
     confidence = float(current["confidence"])
 
-    if STOP["rule"] == "none":                       # full-trajectory recording mode
+    if cfg["rule"] == "none":                        # full-trajectory recording mode
         current.update({"divergence": divergence, "should_stop": False})
         return False, "", {"rule": "none"}
 
-    if STOP["rule"] == "light":                      # teammate's window-free accumulator
-        stability = 0.0 if len(steps) == 1 else max(
-            0.0, steps[-2]["stability_accumulator"] + 1.0 - divergence / STOP["eps"])
-        should_stop = (len(steps) >= 2 and confidence >= STOP["theta"]
-                       and stability >= STOP["kappa"])
-        current.update({"divergence": divergence, "stability_accumulator": stability,
-                        "should_stop": should_stop})
-        return should_stop, ("light_accumulator" if should_stop else ""), {
-            "rule": "light", "divergence": divergence, "confidence": confidence,
-            "stability_accumulator": stability, **{k: STOP[k] for k in
-                                                   ("theta", "eps", "kappa")}}
-
-    # PAPER RULE (Sec 2.4 MCQ / Sec 2.5 open), the default:
-    w = int(STOP["window"])
+    # This predicate is shared with offline replay through semantic regression
+    # tests, ensuring that online and offline decisions use identical rules.
+    w = int(cfg["window"])
+    t = len(steps)
+    # W is a number of complete answer states, so W=3 cannot stop before the
+    # third chunk. The statistic then contains exactly W-1 adjacent changes.
+    enough = t >= max(int(cfg["min_chunks"]), w)
     if task_shape == "mcq":
-        # confidence >= theta AND mean JSD over the last w consecutive pairs <= eps
-        enough = len(steps) >= max(int(STOP["min_chunks"]), w + 1)
-        divs = [s["divergence"] for s in steps[-w:] if s.get("divergence") is not None]
-        divs = divs + [divergence] if divergence is not None else divs
-        mean_jsd = (sum(divs[-w:]) / len(divs[-w:])) if divs else None
-        should_stop = bool(enough and confidence >= STOP["theta"]
-                           and mean_jsd is not None and mean_jsd <= STOP["eps"])
-        evid = {"rule": "windowed_paper", "confidence": confidence,
-                "mean_jsd": mean_jsd, "window": w,
-                "theta": STOP["theta"], "eps": STOP["eps"]}
+        win = [s["posterior"] for s in steps[max(0, t - w):]]
+        stat = (sum(jsd(win[i], win[i + 1]) for i in range(len(win) - 1)) / (len(win) - 1)
+                if len(win) >= 2 else 1.0)
+        should_stop = bool(enough and confidence >= cfg["theta"] and stat <= cfg["eps"])
+        evid = {"rule": "windowed_paper", "confidence": confidence, "mean_jsd": stat,
+                "window": w, "theta": cfg["theta"], "eps": cfg["eps"]}
     else:
-        # open-ended: normalized draft unchanged over w consecutive steps (Sec 2.5).
-        # No confidence gate: the paper reports draft-confidence saturates/anti-predicts.
-        enough = len(steps) >= max(int(STOP["min_chunks"]), w)
-        recent = [s["draft_norm"] for s in steps[-w:]]
-        stable = enough and len(recent) == w and len(set(recent)) == 1 and recent[0]
-        should_stop, evid = bool(stable), {"rule": "windowed_paper_open",
-                                           "window": w, "stable_draft": bool(stable)}
+        # open-ended: same two tests on the draft. An abstention is never a belief
+        # (is_non_answer), the draft confidence must clear theta, and the mean
+        # 1 - token-F1 between consecutive normalized drafts in the window must be
+        # within eps -- exact string equality is the eps -> 0 limit of this test.
+        recent_steps = steps[max(0, t - w):]
+        win = [s["draft_norm"] for s in recent_steps]
+        stat = (sum(1.0 - f1_tokens(win[i], win[i + 1]) for i in range(len(win) - 1))
+                / (len(win) - 1) if len(win) >= 2 else 1.0)
+        valid = bool(enough and len(recent_steps) == w and all(
+            not is_non_answer(s.get("draft", ""))
+            and float(s.get("draft_conf", 0.0)) >= cfg["theta"]
+            for s in recent_steps
+        ))
+        should_stop = bool(valid and stat <= cfg["eps"])
+        evid = {"rule": "windowed_paper_open", "confidence": current.get("draft_conf"),
+                "instability": stat, "valid_recent_drafts": valid,
+                "window": w, "theta": cfg["theta"], "eps": cfg["eps"]}
     current.update({"divergence": divergence, "should_stop": should_stop})
     return should_stop, ("windowed" if should_stop else ""), evid
 
 
-def run_question(client, cfg, row):
+def run_question(client, cfg, row, execution_spec=None, execution_id=None):
     question_t0 = time.time()
     f = cfg["fold"]
     model = cfg["server"]["model"]
+    execution_spec = execution_spec or execution_config(cfg)
+    execution_id = execution_id or execution_fingerprint(execution_spec)
     qb = qblock(row)
     shape = row["task_shape"]
     chunks = [row["context"][i:i + f["chunk_chars"]]
@@ -182,13 +260,7 @@ def run_question(client, cfg, row):
     sys_t = (FOLD_SYS_MCQ if shape == "mcq" else FOLD_SYS_OPEN).format(cap=f["notes_chars"])
     probe_t = PROBE_MCQ if shape == "mcq" else PROBE_OPEN
 
-    cum = probe_tok = verb_tok = gate_tok = baseline_tok = 0
-    baseline_post = None
-    if shape == "mcq" and STOP["use_prior_correction"]:   # B5: fork merged into this flag
-        nr = chat(client, model, "", probe_t.format(qblock=qb, notes="(no notes yet)"),
-                  max_tokens=2, logprobs=True, choices=["A", "B", "C", "D"])
-        cum += usage(nr); baseline_tok += usage(nr)
-        baseline_post = posterior_from_logprobs(nr)
+    cum = probe_tok = verb_tok = gate_tok = 0
 
     notes, steps, stop_trace = "(empty)", [], []
     stop_reason, stop_evidence = "full_context", {}
@@ -207,60 +279,115 @@ def run_question(client, cfg, row):
                 "raw_notes_chars": len(new),
                 "notes_overflow": len(new) > f["notes_chars"]}
         if shape == "mcq":
-            pr = chat(client, model, "", probe_t.format(qblock=qb, notes=notes),
-                      max_tokens=2, logprobs=True, choices=["A", "B", "C", "D"])
-            cum += usage(pr); probe_tok += usage(pr)
-            step["posterior"] = posterior_from_logprobs(pr)
-            if STOP["use_prior_correction"]:
-                corrected = prior_corrected(step["posterior"], baseline_post)
-                step["corrected_posterior"] = corrected
+            measurement_error = None
+            for probe_attempt in range(1, 5):
+                pr = chat(
+                    client, model, "",
+                    probe_t.format(qblock=qb, notes=notes),
+                    max_tokens=32, logprobs=True,
+                    choices=["A", "B", "C", "D"],
+                )
+                call_tokens = usage(pr)
+                cum += call_tokens
+                probe_tok += call_tokens
+                try:
+                    step["posterior"] = posterior_from_logprobs(pr)
+                    step["probe_attempts"] = probe_attempt
+                    break
+                except ProbeInvalid as error:
+                    measurement_error = error
             else:
-                corrected = step["posterior"]
-            choice = max(corrected, key=corrected.get)
+                raise ProbeInvalid(
+                    f"{row['id']} chunk {t}: incomplete A-D measurement after "
+                    f"4 identical attempts: {measurement_error}"
+                ) from measurement_error
+            choice = max(step["posterior"], key=step["posterior"].get)
             step["answer"] = choice
             step["answer_norm"] = choice
-            step["confidence"] = max(corrected.values())
+            step["confidence"] = max(step["posterior"].values())
         else:
-            pr = chat(client, model, "", probe_t.format(qblock=qb, notes=notes),
-                      max_tokens=32, logprobs=True)
-            cum += usage(pr); probe_tok += usage(pr)
-            txt = (pr.choices[0].message.content or "").strip()
+            # Provider adapters occasionally omit generated-token logprobs while
+            # returning text. Repeating the same deterministic measurement is safe;
+            # silently replacing a missing measurement with confidence=0 is not.
             lps = []
-            try:
-                lps = [float(x.logprob) for x in pr.choices[0].logprobs.content]
-            except Exception:  # noqa: BLE001
-                pass
+            txt = ""
+            for attempt in range(1, 5):
+                pr = chat(client, model, "", probe_t.format(qblock=qb, notes=notes),
+                          max_tokens=f["draft_tokens"], logprobs=True)
+                call_tokens = usage(pr)
+                cum += call_tokens
+                probe_tok += call_tokens
+                txt = (pr.choices[0].message.content or "").strip()
+                try:
+                    content = pr.choices[0].logprobs.content
+                    lps = [float(x.logprob) for x in (content or [])]
+                except (AttributeError, TypeError):
+                    lps = []
+                if txt and lps:
+                    break
+            if not txt or not lps:
+                raise ProbeInvalid(
+                    f"{row['id']} chunk {t}: open-answer probe omitted "
+                    "answer text or generated-token logprobs after 4 attempts"
+                )
             step["draft"] = txt
+            step["probe_attempts"] = attempt
             step["draft_norm"] = normalize_draft(txt)
             step["draft_conf"] = math.exp(sum(lps) / len(lps)) if lps else 0.0
             step["draft_logprobs"] = [round(x, 4) for x in lps]
             step["answer"] = txt
             step["answer_norm"] = step["draft_norm"]
             step["confidence"] = step["draft_conf"]
-        if STOP["record_verbalized"]:      # numeric asked-confidence (analyze.py comparator)
-            vr = chat(client, model, "", VERB.format(qblock=qb, notes=notes), max_tokens=8)
-            cum += usage(vr); verb_tok += usage(vr)
-            m = re.search(r"\d{1,3}", vr.choices[0].message.content or "")
-            step["verbalized"] = float(min(100, max(0, int(m.group())))) if m else 50.0
-        if STOP["record_gate"]:            # GRU-Mem exit gate = the asked row of Table 1
-            gr = chat(client, model, "", VERBALIZED_PROMPT.format(qblock=qb, notes=notes),
-                      max_tokens=8)
-            cum += usage(gr); gate_tok += usage(gr)
-            gtxt = (gr.choices[0].message.content or "").lower()
-            step["verbalized_stop"] = ("end" in gtxt and "continue" not in gtxt)
+        if STOP["record_verbalized"]:      # numeric asked-confidence comparator
+            numeric = None
+            for verbal_attempt in range(1, 5):
+                vr = chat(
+                    client, model, "", VERB.format(qblock=qb, notes=notes),
+                    max_tokens=32,
+                )
+                call_tokens = usage(vr)
+                cum += call_tokens
+                verb_tok += call_tokens
+                match = re.fullmatch(
+                    r"\s*(\d{1,3}(?:\.\d+)?)\s*%?\s*",
+                    vr.choices[0].message.content or "",
+                )
+                if match and 0 <= float(match.group(1)) <= 100:
+                    numeric = float(match.group(1))
+                    break
+            step["verbalized"] = numeric
+            step["verbalized_valid"] = numeric is not None
+            step["verbalized_attempts"] = verbal_attempt
+        if STOP["record_gate"]:            # asked END/CONTINUE gate ablation
+            gate_value = None
+            gate_raw = ""
+            for gate_attempt in range(1, 5):
+                gr = chat(
+                    client, model, "",
+                    VERBALIZED_PROMPT.format(qblock=qb, notes=notes),
+                    max_tokens=32,
+                )
+                call_tokens = usage(gr)
+                cum += call_tokens
+                gate_tok += call_tokens
+                gate_raw = gr.choices[0].message.content or ""
+                gate_value = parse_gate_response(gate_raw)
+                if gate_value is not None:
+                    break
+            step["verbalized_stop"] = gate_value
+            step["verbalized_gate_valid"] = gate_value is not None
+            step["verbalized_gate_attempts"] = gate_attempt
+            step["verbalized_gate_raw"] = gate_raw
         step["cum_tokens"] = cum
         # Split counters so each replayed policy is priced for only the calls it issues.
         # Lumping charged measured stopping for the verbalized comparator and vice versa.
         step["cum_probe_tokens"] = probe_tok
         step["cum_verb_tokens"] = verb_tok
         step["cum_gate_tokens"] = gate_tok
-        step["cum_baseline_tokens"] = baseline_tok
         step["cum_wall_s"] = round(time.time() - question_t0, 3)
         steps.append(step)
 
-        should_stop, reason, evidence = online_stop_decision(
-            steps, shape, baseline_post
-        )
+        should_stop, reason, evidence = online_stop_decision(steps, shape)
         step["step_latency_s"] = round(time.time() - step_t0, 6)
         step["cum_latency_s"] = round(time.time() - question_t0, 6)
         stop_trace.append({
@@ -279,25 +406,32 @@ def run_question(client, cfg, row):
     rec = {k: v for k, v in row.items() if k != "context"}
     source_chars_read = min(len(row["context"]), len(steps) * f["chunk_chars"])
     rec.update({"n_chunks": len(chunks), "chunks_read": len(steps),
-                "method": "light", "chunk_chars": f["chunk_chars"],
+                "method": "readenough", "chunk_chars": f["chunk_chars"],
                 "source_chars_read": source_chars_read,
                 "stopped_early": len(steps) < len(chunks),
                 "stop_reason": stop_reason, "stop_evidence": stop_evidence,
                 "stop_trace": stop_trace,
                 # Only stamp online_stop_config when a runtime rule could TRUNCATE the
                 # trajectory. Under rule "none" nothing is truncated, so the file stays a
-                # legitimate full-trajectory input for analyze.py policies (audit #22 guard).
+                # legitimate full-trajectory input for analyze.py policies.
                 **({"recording_mode": "full_trajectory"} if STOP["rule"] == "none"
                    else {"online_stop_config": dict(STOP)}),
                 "stop_rule_used": STOP["rule"],
                 "probe_template_version": "v2",
+                "protocol_id": PROTOCOL_ID,
+                "execution_config": execution_spec,
+                "execution_fingerprint": execution_id,
                 # Which weights produced this trajectory. Without it, two runs are
                 # indistinguishable after the fact and a mislabeled model is unfalsifiable.
                 "model": model,
                 "base_url": cfg["server"].get("base_url"),
-                "model_calls_per_open_chunk": 2,
+                "required_calls_per_chunk": 2,
+                "recorded_optional_signals": {
+                    "numeric_confidence": bool(STOP["record_verbalized"]),
+                    "asked_gate": bool(STOP["record_gate"]),
+                },
                 "notes_retention": "rolling_tail", "steps": steps,
-                "baseline_posterior": baseline_post, "final_notes": notes,
+                "final_notes": notes,
                 "wall_s": round(time.time() - question_t0, 3)})
     if "needle_position_chars" in row:
         rec["needle_seen"] = int(row["needle_position_chars"]) < source_chars_read
@@ -308,19 +442,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--config", default="config.yaml")
+    ap.add_argument("--config", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--workers", type=int, default=0,
                     help="override fold.workers; 1 = strictly sequential")
-    ap.add_argument("--rule", choices=["none", "windowed", "light"], default=None,
+    ap.add_argument("--rule", choices=["none", "windowed"], default=None,
                     help="override online_stop.rule (none = full-trajectory recording)")
     ap.add_argument("--record-verbalized", dest="record_verbalized",
                     action="store_true", default=None,
                     help="log numeric asked-confidence each step (analyze.py comparator)")
     ap.add_argument("--record-gate", dest="record_gate", action="store_true", default=None,
-                    help="also log the GRU-Mem exit-gate decision (Table 1 asked row)")
-    ap.add_argument("--no-prior-correction", dest="no_pc", action="store_true",
-                    help="ablation: raw MCQ posteriors, skips the question-only probe")
+                    help="also log the separately prompted END/CONTINUE decision")
     a = ap.parse_args()
     cfg = load_config(a.config)
     STOP.update({k: v for k, v in (cfg.get("online_stop") or {}).items() if k in STOP})
@@ -330,37 +462,92 @@ def main():
         STOP["record_verbalized"] = True
     if a.record_gate:
         STOP["record_gate"] = True
-    if a.no_pc:
-        STOP["use_prior_correction"] = False
-    rows = read_jsonl(a.data)
+    expected_execution = execution_config(cfg)
+    expected_fingerprint = execution_fingerprint(expected_execution)
+    all_rows = read_jsonl(a.data)
+    if len({str(row["id"]) for row in all_rows}) != len(all_rows):
+        raise RuntimeError("Prepared input contains duplicate sample IDs")
+    source_by_id = {str(row["id"]): row for row in all_rows}
+    rows = all_rows
     if a.limit:
         rows = rows[: a.limit]
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    if Path(a.out).exists():
+        for existing in read_jsonl(a.out):
+            if existing.get("failed"):
+                continue
+            sample_id = str(existing.get("id"))
+            source = source_by_id.get(sample_id)
+            if source is None:
+                # RULER-HotpotQA is intentionally prepared as two disjoint cohorts
+                # and the README appends both to one output. Permit only that
+                # explicitly tagged benchmark; every other cross-input reuse fails.
+                if not compatible_disjoint_ruler_cohort(existing, all_rows):
+                    raise RuntimeError(
+                        f"Output contains ID {sample_id!r} outside the prepared input; "
+                        "use a new output path"
+                    )
+                validate_execution_resume(
+                    existing, expected_execution, expected_fingerprint
+                )
+                continue
+            validate_execution_resume(
+                existing, expected_execution, expected_fingerprint
+            )
+            if existing.get("model") != cfg["server"]["model"]:
+                raise RuntimeError(
+                    f"Output ID {sample_id} uses model={existing.get('model')!r}; "
+                    "use a new output path"
+                )
+            if existing.get("protocol_id") != PROTOCOL_ID:
+                raise RuntimeError(
+                    f"Output ID {sample_id} uses another prompt/controller protocol; "
+                    "use a new output path"
+                )
+            if int(existing.get("chunk_chars", -1)) != int(cfg["fold"]["chunk_chars"]):
+                raise RuntimeError(
+                    f"Output ID {sample_id} uses another chunk size; use a new output path"
+                )
+            if existing.get("stop_rule_used") != STOP["rule"]:
+                raise RuntimeError(
+                    f"Output ID {sample_id} uses stop rule "
+                    f"{existing.get('stop_rule_used')!r}, expected {STOP['rule']!r}"
+                )
+            if source.get("build_id") is not None and (
+                existing.get("build_id") != source.get("build_id")
+            ):
+                raise RuntimeError(
+                    f"Output ID {sample_id} belongs to another data build; "
+                    "use a new output path"
+                )
     done = resume_ids(a.out)
     rows = [r for r in rows if r["id"] not in done]
     print(f"online_stop={STOP}")
     print(f"{len(done)} done, {len(rows)} to run")
     # Questions are independent, so they run concurrently against one vLLM server.
-    # workers=1 reproduces the strictly sequential Light behaviour.
+    # Chunks remain sequential inside each question.
     W = max(1, int(a.workers or cfg["fold"].get("workers", 1)))
     print(f"workers={W}")
     client = make_client(cfg)
+    if any(row.get("task_shape") == "mcq" for row in rows):
+        verify_constrained_decoding(client, cfg["server"]["model"])
+        print("MCQ constrained-decoding preflight: PASS", flush=True)
     t0 = time.time()
     n_done = 0
 
     def work(row):
         try:
-            return row, run_question(client, cfg, row), None
-        except ProbeInvalid:
-            raise                      # audit fix #2: never score an instrument fault
-        except Exception as error:     # noqa: BLE001 - durable failed record, arms stay symmetric
+            return row, run_question(
+                client, cfg, row, expected_execution, expected_fingerprint
+            ), None
+        except Exception as error:     # noqa: BLE001 - durable failure, retried next pass
             return row, {"id": row["id"], "failed": True, "error": str(error)[:300],
                          "steps": []}, error
 
     with ThreadPoolExecutor(max_workers=W) as ex:
         futs = [ex.submit(work, r) for r in rows]
         for fut in as_completed(futs):
-            row, rec, err = fut.result()          # ProbeInvalid propagates and aborts
+            row, rec, err = fut.result()
             with _WLOCK:                          # save before printing: printed == durable
                 append_jsonl(a.out, rec)
             n_done += 1
@@ -373,7 +560,6 @@ def main():
                 f"read={rec['chunks_read']}/{rec['n_chunks']} "
                 f"answer={final['answer']!r} "
                 f"confidence={final['confidence']:.4f} "
-                f"stability={final.get('stability_accumulator', -1):.3f} "
                 f"reason={rec['stop_reason']} "
                 f"tokens={final['cum_tokens']:,} "
                 f"latency={rec['wall_s']:.1f}s "
